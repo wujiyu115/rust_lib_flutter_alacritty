@@ -1770,6 +1770,87 @@ mod tests {
         assert_eq!(e.full_snapshot().display_offset, 0);
     }
 
+    /// Feed `n` numbered lines so the 3-row screen accrues scrollback.
+    fn pump_lines(e: &mut TerminalEngine, n: usize) {
+        for i in 0..n {
+            e.advance(format!("line{:02}\r\n", i).into_bytes());
+        }
+    }
+
+    /// Stream LF-driven scrolls inside a partial DECSTBM region (TUIs pin a
+    /// status strip and scroll above it): `CSI 2;3r`, cursor to the region's
+    /// bottom row, then LFs.
+    fn pump_partial_region_scrolls(e: &mut TerminalEngine, count: usize) {
+        e.advance(b"\x1b[2;3r".to_vec());
+        e.advance(b"\x1b[3;1H".to_vec());
+        for _ in 0..count {
+            e.advance(b"\n".to_vec());
+        }
+        e.advance(b"\x1b[r".to_vec());
+    }
+
+    #[test]
+    fn partial_region_scrolls_do_not_pump_display_offset() {
+        // Regression (mobile mirror): TUI output that scrolls only part of the
+        // screen moves in-screen rows but pushes nothing into history, so it
+        // must not walk display_offset away from the content being read.
+        let mut e = engine(10, 3);
+        pump_lines(&mut e, 20);
+        e.scroll_lines(2);
+        assert_eq!(e.term.grid().display_offset(), 2);
+        let history_before = e.term.grid().history_size();
+
+        pump_partial_region_scrolls(&mut e, 5);
+
+        assert_eq!(
+            e.term.grid().display_offset(),
+            2,
+            "partial-region scrolls must not drift display_offset"
+        );
+        assert_eq!(
+            e.term.grid().history_size(),
+            history_before,
+            "partial-region scrolls must not grow history"
+        );
+    }
+
+    #[test]
+    fn display_offset_never_escapes_history_during_region_scrolls() {
+        // Unbounded pumping past history_size maps the viewport outside the
+        // buffer, where row indexing wraps to the wrong end of the ring and
+        // renders unrelated (oldest) content at the live position.
+        let mut e = engine(10, 3);
+        pump_lines(&mut e, 20);
+        e.scroll_lines(2);
+
+        pump_partial_region_scrolls(&mut e, 200);
+
+        let offset = e.term.grid().display_offset();
+        let history = e.term.grid().history_size();
+        assert!(
+            offset <= history,
+            "display_offset {offset} escaped history {history}"
+        );
+    }
+
+    #[test]
+    fn full_screen_output_keeps_scrolled_viewport_anchored() {
+        // Control for the fix: output that really scrolls the full screen
+        // pushes lines into history, so a scrolled-up viewport must stay
+        // anchored on the same content (display_offset tracks history growth).
+        let mut e = engine(10, 3);
+        pump_lines(&mut e, 20);
+        e.scroll_lines(2);
+        let history_before = e.term.grid().history_size();
+
+        for i in 0..5 {
+            e.advance(format!("more{}\r\n", i).into_bytes());
+        }
+
+        assert_eq!(e.term.grid().display_offset(), 2 + 5);
+        assert_eq!(e.term.grid().history_size(), history_before + 5);
+    }
+
     #[test]
     fn scroll_refresh_ships_edge_rows_not_full_grid() {
         let mut e = engine(10, 5);

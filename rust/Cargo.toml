@@ -8,11 +8,16 @@ crate-type = ["cdylib", "staticlib"]
 
 [dependencies]
 flutter_rust_bridge = "=2.12.0"
-# Fork pin: RegexSearch::with_case_insensitive (until upstream merges).
-# Bump `rev` to move the engine forward. To hack locally, add a [patch] path.
+# Upstream pin kept for provenance; the [patch] below overrides it with a
+# vendored copy. Local diff vs hhoao/alacritty@e6cf18f: grid::scroll_up gates
+# the display_offset bump on region.start == 0 (partial-region scrolls no
+# longer drift the viewport past history_size).
 alacritty_terminal = { git = "https://github.com/hhoao/alacritty.git", rev = "e6cf18ffcd099aa6118da35ea2476a50d54bd3b2" }
 log = "0.4"
 regex-syntax = "0.8"
+
+[patch."https://github.com/hhoao/alacritty.git"]
+alacritty_terminal = { path = "vendor/alacritty_terminal" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }
