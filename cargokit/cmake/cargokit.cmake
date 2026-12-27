@@ -16,6 +16,20 @@ endif()
 #                    used on windows to force linking with library.
 function(apply_cargokit target manifest_dir lib_name any_symbol_name)
 
+    # Plugin CMake directories do not inherit FLUTTER_ROOT from the sibling
+    # flutter/ subdirectory, and the desktop build tool does not always export
+    # it to custom commands. Resolve it from the generated config (or the
+    # environment) so CargoKit can locate the Dart SDK on Windows.
+    if (NOT FLUTTER_ROOT)
+        set(_cargokit_flutter_config "${CMAKE_SOURCE_DIR}/flutter/ephemeral/generated_config.cmake")
+        if (EXISTS "${_cargokit_flutter_config}")
+            include("${_cargokit_flutter_config}")
+        endif()
+    endif()
+    if (NOT FLUTTER_ROOT AND DEFINED ENV{FLUTTER_ROOT})
+        file(TO_CMAKE_PATH "$ENV{FLUTTER_ROOT}" FLUTTER_ROOT)
+    endif()
+
     set(CARGOKIT_LIB_NAME "${lib_name}")
     set(CARGOKIT_LIB_FULL_NAME "${CMAKE_SHARED_MODULE_PREFIX}${CARGOKIT_LIB_NAME}${CMAKE_SHARED_MODULE_SUFFIX}")
     if (CMAKE_CONFIGURATION_TYPES)
@@ -42,6 +56,7 @@ function(apply_cargokit target manifest_dir lib_name any_symbol_name)
         "CARGOKIT_TARGET_PLATFORM=${CARGOKIT_TARGET_PLATFORM}"
         "CARGOKIT_TOOL_TEMP_DIR=${CARGOKIT_TEMP_DIR}/tool"
         "CARGOKIT_ROOT_PROJECT_DIR=${CMAKE_SOURCE_DIR}"
+        "FLUTTER_ROOT=${FLUTTER_ROOT}"
     )
 
     if (WIN32)

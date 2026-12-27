@@ -10,6 +10,11 @@ pub fn engine_new(columns: u16, rows: u16, config: EngineConfig) -> TerminalEngi
     TerminalEngine::new(columns, rows, config)
 }
 
+#[frb(sync)]
+pub fn engine_set_conpty(engine: &mut TerminalEngine, enabled: bool) {
+    engine.set_conpty(enabled);
+}
+
 pub async fn engine_advance(engine: &mut TerminalEngine, bytes: Vec<u8>) {
     // §6 panic isolation: a malformed sequence must never abort the app.
     if std::panic::catch_unwind(AssertUnwindSafe(|| engine.advance(bytes))).is_err() {

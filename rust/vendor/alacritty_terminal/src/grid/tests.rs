@@ -388,3 +388,84 @@ fn wrap_cell(c: char) -> Cell {
     cell.flags.insert(Flags::WRAPLINE);
     cell
 }
+
+// ConPTY keeps its viewport anchored on the first logical line through a resize, so growing the
+// grid must not keep a row pulled out of scrollback in the viewport.
+#[test]
+fn conpty_height_grow_pushes_pulled_history_back() {
+    let mut grid = Grid::<Cell>::new(2, 2, 5);
+    grid[Line(0)][Column(0)] = cell('a');
+    grid.scroll_up::<crate::vte::ansi::Color>(&(Line(0)..Line(2)), 1);
+    grid[Line(0)][Column(0)] = cell('b');
+
+    grid.resize_conpty(true, 3, 2);
+
+    assert_eq!(grid[Line(0)][Column(0)], cell('b'));
+    assert!(grid[Line(1)].is_clear());
+    assert!(grid[Line(2)].is_clear());
+    assert_eq!(grid.history_size(), 1);
+    assert_eq!(grid[Line(-1)][Column(0)], cell('a'));
+}
+
+// Reflowing a wrapped line into fewer rows frees a row that the plain resize fills from history.
+#[test]
+fn conpty_width_grow_keeps_anchor_row() {
+    let mut grid = Grid::<Cell>::new(2, 2, 5);
+    grid[Line(0)][Column(0)] = cell('a');
+    grid.scroll_up::<crate::vte::ansi::Color>(&(Line(0)..Line(2)), 1);
+    grid[Line(0)][Column(0)] = cell('b');
+    grid[Line(0)][Column(1)] = wrap_cell('c');
+
+    grid.resize_conpty(true, 2, 4);
+
+    assert_eq!(grid[Line(0)][Column(0)], cell('b'));
+    assert_eq!(grid[Line(0)][Column(1)], cell('c'));
+    assert!(grid[Line(1)].is_clear());
+    assert_eq!(grid[Line(-1)][Column(0)], cell('a'));
+}
+
+// Narrowing wraps a line onto a new row, pushing the anchor row into history. Blank rows below
+// the cursor make room to pull it back.
+#[test]
+fn conpty_width_shrink_pulls_rows_back_while_blanks_remain() {
+    let mut grid = Grid::<Cell>::new(3, 4, 5);
+    for (column, c) in "abcd".chars().enumerate() {
+        grid[Line(0)][Column(column)] = cell(c);
+    }
+    grid[Line(1)][Column(0)] = cell('x');
+    grid[Line(1)][Column(1)] = cell('y');
+    grid.cursor.point = Point::new(Line(1), Column(2));
+
+    grid.resize_conpty(true, 3, 2);
+
+    assert_eq!(grid[Line(0)][Column(0)], cell('a'));
+    assert_eq!(grid[Line(0)][Column(1)], wrap_cell('b'));
+    assert_eq!(grid[Line(1)][Column(0)], cell('c'));
+    assert_eq!(grid[Line(1)][Column(1)], cell('d'));
+    assert_eq!(grid[Line(2)][Column(0)], cell('x'));
+    assert_eq!(grid[Line(2)][Column(1)], cell('y'));
+    assert_eq!(grid.cursor.point, Point::new(Line(2), Column(1)));
+    assert_eq!(grid.history_size(), 0);
+}
+
+// Without blank rows below the cursor there is no room to pull pushed rows back, so the resize
+// has to keep the content it reflowed instead of dropping real cells.
+#[test]
+fn conpty_width_shrink_keeps_content_without_blank_rows() {
+    let mut grid = Grid::<Cell>::new(3, 4, 5);
+    for (column, c) in "abcd".chars().enumerate() {
+        grid[Line(0)][Column(column)] = cell(c);
+    }
+    grid[Line(1)][Column(0)] = cell('x');
+    grid[Line(2)][Column(0)] = cell('z');
+    grid.cursor.point = Point::new(Line(1), Column(2));
+
+    grid.resize_conpty(true, 3, 2);
+
+    assert_eq!(grid[Line(0)][Column(0)], cell('c'));
+    assert_eq!(grid[Line(0)][Column(1)], cell('d'));
+    assert_eq!(grid[Line(1)][Column(0)], cell('x'));
+    assert_eq!(grid[Line(2)][Column(0)], cell('z'));
+    assert_eq!(grid[Line(-1)][Column(0)], cell('a'));
+    assert_eq!(grid[Line(-1)][Column(1)], wrap_cell('b'));
+}

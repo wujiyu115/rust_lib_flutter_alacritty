@@ -1,6 +1,7 @@
 pub mod api;
 pub mod csi_mode_scan;
 mod engine;
+mod scroll_anchor;
 pub mod view_frame;
 mod event_proxy;
 mod frb_generated;

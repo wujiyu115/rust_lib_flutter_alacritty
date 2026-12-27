@@ -653,6 +653,20 @@ impl<T> Term<T> {
 
     /// Resize terminal to new dimensions.
     pub fn resize<S: Dimensions>(&mut self, size: S) {
+        self.resize_inner(size, false);
+    }
+
+    /// Resize terminal the way ConPTY's own screen buffer does.
+    ///
+    /// ConPTY keeps the first logical line of its viewport on the same row and repaints the
+    /// viewport from the top, so the viewport has to stay anchored on that line instead of
+    /// following the cursor. Only the normal screen without a custom scrolling region gets the
+    /// correction; everything else falls back to [`Term::resize`].
+    pub fn resize_conpty<S: Dimensions>(&mut self, size: S) {
+        self.resize_inner(size, true);
+    }
+
+    fn resize_inner<S: Dimensions>(&mut self, size: S, conpty: bool) {
         let old_cols = self.columns();
         let old_lines = self.screen_lines();
 
@@ -674,7 +688,11 @@ impl<T> Term<T> {
         self.vi_mode_cursor.point.line += delta;
 
         let is_alt = self.mode.contains(TermMode::ALT_SCREEN);
-        self.grid.resize(!is_alt, num_lines, num_cols);
+        if conpty && !is_alt && self.scroll_region == (Line(0)..Line(old_lines as i32)) {
+            self.grid.resize_conpty(!is_alt, num_lines, num_cols);
+        } else {
+            self.grid.resize(!is_alt, num_lines, num_cols);
+        }
         self.inactive_grid.resize(is_alt, num_lines, num_cols);
 
         // Invalidate selection and tabs only when necessary.
@@ -2937,6 +2955,68 @@ mod tests {
 
         assert_eq!(term.history_size(), 0);
         assert_eq!(term.grid.cursor.point, Point::new(Line(19), Column(0)));
+    }
+
+    /// Fill a two row viewport with "aa" on its first row, "bb" on its second and "xx" in
+    /// scrollback.
+    fn conpty_term_fixture() -> (TermSize, Term<VoidListener>) {
+        let size = TermSize::new(4, 2);
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+
+        {
+            let grid = term.grid_mut();
+            grid[Line(0)][Column(0)].c = 'x';
+            grid[Line(0)][Column(1)].c = 'x';
+        }
+        term.newline();
+        {
+            let grid = term.grid_mut();
+            grid[Line(1)][Column(0)].c = 'a';
+            grid[Line(1)][Column(1)].c = 'a';
+        }
+        term.newline();
+        {
+            let grid = term.grid_mut();
+            grid[Line(1)][Column(0)].c = 'b';
+            grid[Line(1)][Column(1)].c = 'b';
+            grid.cursor.point.column = Column(2);
+        }
+
+        assert_eq!(term.history_size(), 1);
+
+        (size, term)
+    }
+
+    #[test]
+    fn conpty_resize_keeps_viewport_anchor() {
+        let (mut size, mut term) = conpty_term_fixture();
+
+        // ConPTY repaints its viewport from the top, so "xx" must stay in scrollback.
+        size.screen_lines = 4;
+        term.resize_conpty(size);
+
+        assert_eq!(term.history_size(), 1);
+        assert_eq!(term.grid[Line(0)][Column(0)].c, 'a');
+        assert_eq!(term.grid[Line(1)][Column(0)].c, 'b');
+        assert!(term.grid[Line(2)].is_clear());
+        assert!(term.grid[Line(3)].is_clear());
+        assert_eq!(term.grid[Line(-1)][Column(0)].c, 'x');
+        assert_eq!(term.grid.cursor.point, Point::new(Line(1), Column(2)));
+    }
+
+    #[test]
+    fn conpty_resize_keeps_custom_scroll_region() {
+        let (mut size, mut term) = conpty_term_fixture();
+
+        // An app's scrolling region repaints itself, so the correction has to stay out of it.
+        term.scroll_region = Line(0)..Line(1);
+        size.screen_lines = 4;
+        term.resize_conpty(size);
+
+        assert_eq!(term.history_size(), 0);
+        assert_eq!(term.grid[Line(0)][Column(0)].c, 'x');
+        assert_eq!(term.grid[Line(1)][Column(0)].c, 'a');
+        assert_eq!(term.grid[Line(2)][Column(0)].c, 'b');
     }
 
     #[test]

@@ -385,6 +385,9 @@ pub struct TerminalEngine {
     /// Retained RGBA pixmap for the Rust-raster present path (Dart uploads to
     /// `ui.Image`). `None` until the first [`Self::take_raster_present`].
     raster: Option<TerminalRasterPresent>,
+    /// Windows ConPTY repaints its viewport from the top on resize, so account
+    /// for its reflow quirks rather than pretending the host is xterm.
+    conpty: bool,
 }
 
 impl TerminalEngine {
@@ -432,6 +435,7 @@ impl TerminalEngine {
             color_scheme_subscribed: false,
             synchronized_output_active: false,
             raster: None,
+            conpty: false,
         }
     }
 
@@ -521,8 +525,18 @@ impl TerminalEngine {
         // Resize clamps display_offset; drop any sub-cell offset so the viewport
         // lands flush on a line after a reflow.
         self.scroll_fraction = 0.0;
+        let anchor = crate::scroll_anchor::ScrollAnchor::capture(&self.term);
         let size = clamped_term_size(columns, rows);
-        self.term.resize(size);
+        if self.conpty {
+            self.term.resize_conpty(size);
+        } else {
+            self.term.resize(size);
+        }
+        crate::scroll_anchor::restore_viewport(anchor, &mut self.term);
+    }
+
+    pub fn set_conpty(&mut self, enabled: bool) {
+        self.conpty = enabled;
     }
 
     pub fn search_is_active(&self) -> bool {

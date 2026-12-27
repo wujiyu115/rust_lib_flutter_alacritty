@@ -9,6 +9,16 @@ use crate::term::cell::{Flags, ResetDiscriminant};
 use crate::grid::row::Row;
 use crate::grid::{Dimensions, Grid, GridCell};
 
+/// Tracks the ConPTY viewport's anchor row through a resize.
+///
+/// Reflow moves cells between rows instead of keeping row identity, so the anchor row is only
+/// followed by the number of buffer rows below it.
+#[derive(Clone, Copy, Debug)]
+struct ConptyAnchor {
+    /// Buffer rows strictly below the anchor row. `None` once the anchor row is gone.
+    below: Option<usize>,
+}
+
 impl<T: GridCell + Default + PartialEq> Grid<T> {
     /// Resize the grid's width and/or height.
     pub fn resize<D>(&mut self, reflow: bool, lines: usize, columns: usize)
@@ -16,23 +26,180 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
         T: ResetDiscriminant<D>,
         D: PartialEq,
     {
+        self.resize_inner(reflow, lines, columns, None);
+    }
+
+    /// Resize the grid the way ConPTY's own screen buffer does.
+    ///
+    /// ConPTY keeps the first logical line of its viewport on the same row through a resize and
+    /// repaints the viewport from the top. Alacritty instead keeps the cursor's rows in place,
+    /// which pulls rows out of history when rows are freed and pushes rows into history when
+    /// reflow needs more room. ConPTY's repaint then overwrites the pulled rows or repeats the
+    /// pushed ones, so put the viewport's first logical line back on its row: pulled rows return
+    /// to history with blank rows below, pushed rows come back while blank rows below the cursor
+    /// make room for them.
+    ///
+    /// The correction only touches the live viewport, so the caller must make sure the terminal
+    /// is on its normal screen and has no custom scrolling region.
+    pub fn resize_conpty<D>(&mut self, reflow: bool, lines: usize, columns: usize)
+    where
+        T: ResetDiscriminant<D>,
+        D: PartialEq,
+    {
+        let anchor_line = match self.conpty_anchor_line() {
+            Some(anchor_line) => anchor_line,
+            None => {
+                self.resize_inner(reflow, lines, columns, None);
+                return;
+            },
+        };
+
+        let anchor = ConptyAnchor { below: Some(self.lines - 1 - anchor_line.0 as usize) };
+        let below = match self.resize_inner(reflow, lines, columns, Some(anchor)) {
+            Some(ConptyAnchor { below: Some(below) }) => below,
+            _ => return,
+        };
+
+        // The anchor row's line position after the resize, which may be in history.
+        let new_line = Line(self.lines as i32 - 1 - below as i32);
+        let shift = new_line - anchor_line;
+
+        match shift.0.cmp(&0) {
+            // Rows were pulled out of history. Push them back and blank the rows they left.
+            Ordering::Greater => {
+                let positions = shift.0 as usize;
+
+                // Pushing rows into a full scrollback would corrupt the ring buffer.
+                if positions > self.max_scroll_limit.saturating_sub(self.history_size()) {
+                    return;
+                }
+
+                self.scroll_up(&(Line(0)..Line(self.lines as i32)), positions);
+
+                // The content moved up, so move the cursors with it.
+                self.cursor.point.line = max(self.cursor.point.line - shift, Line(0));
+                self.saved_cursor.point.line = max(self.saved_cursor.point.line - shift, Line(0));
+            },
+            // Rows were pushed into history. Pull them back while blank rows below the cursor
+            // make room for them, and stop as soon as they don't.
+            Ordering::Less => {
+                let mut remaining = -shift.0;
+                let mut pulled = 0;
+
+                while remaining > 0 {
+                    if self.history_size() == 0
+                        || self.cursor.point.line.0 >= self.lines as i32 - 1
+                        || !self[Line(self.lines as i32 - 1)].is_clear()
+                    {
+                        break;
+                    }
+
+                    self.pull_conpty_row();
+                    self.cursor.point.line += 1;
+                    self.saved_cursor.point.line =
+                        min(self.saved_cursor.point.line + 1, Line(self.lines as i32 - 1));
+
+                    pulled += 1;
+                    remaining -= 1;
+                }
+
+                // Keep pulled rows usable at the new width.
+                for line in (0..pulled).map(Line::from) {
+                    if self[line].len() < columns {
+                        self.raw[line].grow(columns);
+                    }
+                }
+            },
+            Ordering::Equal => (),
+        }
+    }
+
+    /// Resize the grid, optionally tracking the passed anchor row through it.
+    fn resize_inner<D>(
+        &mut self,
+        reflow: bool,
+        lines: usize,
+        columns: usize,
+        mut anchor: Option<ConptyAnchor>,
+    ) -> Option<ConptyAnchor>
+    where
+        T: ResetDiscriminant<D>,
+        D: PartialEq,
+    {
         // Use empty template cell for resetting cells due to resize.
         let template = mem::take(&mut self.cursor.template);
 
+        let old_lines = self.lines;
+
         match self.lines.cmp(&lines) {
-            Ordering::Less => self.grow_lines(lines),
-            Ordering::Greater => self.shrink_lines(lines),
+            Ordering::Less => {
+                // Every row pulled out of history moves the content below the anchor down.
+                let lines_added = lines - self.lines;
+                let from_history = min(self.history_size(), lines_added);
+                if let Some(anchor) = anchor.as_mut() {
+                    anchor.below = anchor.below.map(|below| below + lines_added - from_history);
+                }
+
+                self.grow_lines(lines);
+            },
+            Ordering::Greater => {
+                // Rows are only dropped below the anchor when the cursor fits without scrolling.
+                let required_scrolling = (self.cursor.point.line.0 as usize + 1).saturating_sub(lines);
+                if required_scrolling == 0 {
+                    if let Some(anchor) = anchor.as_mut() {
+                        anchor.below =
+                            anchor.below.map(|below| below.saturating_sub(old_lines - lines));
+                    }
+                }
+
+                self.shrink_lines(lines);
+            },
             Ordering::Equal => (),
         }
 
         match self.columns.cmp(&columns) {
-            Ordering::Less => self.grow_columns(reflow, columns),
-            Ordering::Greater => self.shrink_columns(reflow, columns),
+            Ordering::Less => anchor = self.grow_columns(reflow, columns, anchor),
+            Ordering::Greater => anchor = self.shrink_columns(reflow, columns, anchor),
             Ordering::Equal => (),
         }
 
         // Restore template cell.
         self.cursor.template = template;
+
+        anchor
+    }
+
+    /// First row at or after the viewport top that starts a logical line and holds content.
+    fn conpty_anchor_line(&self) -> Option<Line> {
+        for line in (0..self.lines).map(|line| Line(line as i32)) {
+            // A wrapped row above means this row continues that line instead of starting one.
+            let continues = line.0 == 0
+                && self.history_size() > 0
+                && self[Line(-1)].last().map_or(false, |cell| cell.flags().contains(Flags::WRAPLINE));
+
+            if !continues && !self[line].is_clear() {
+                return Some(line);
+            }
+        }
+
+        None
+    }
+
+    /// Pull the newest history row into the top of the viewport and drop the bottom row.
+    ///
+    /// The caller has to make sure the bottom row is blank.
+    fn pull_conpty_row(&mut self) {
+        let lines = self.lines;
+
+        // Extending the viewport upwards exposes the newest history row at the top.
+        self.raw.grow_visible_lines(lines + 1);
+
+        // Rotate the dropped bottom row out and pin the viewport back to its size.
+        self.raw.rotate_down(1);
+        self.raw.shrink_visible_lines(lines);
+
+        // Drop the blank scrollback slot that `grow_visible_lines` reserved.
+        self.raw.shrink_lines(1);
     }
 
     /// Add lines to the visible area.
@@ -98,7 +265,12 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
     }
 
     /// Grow number of columns in each row, reflowing if necessary.
-    fn grow_columns(&mut self, reflow: bool, columns: usize) {
+    fn grow_columns(
+        &mut self,
+        reflow: bool,
+        columns: usize,
+        mut anchor: Option<ConptyAnchor>,
+    ) -> Option<ConptyAnchor> {
         // Check if a row needs to be wrapped.
         let should_reflow = |row: &Row<T>| -> bool {
             let len = Column(row.len());
@@ -118,11 +290,20 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
 
         let mut rows = self.raw.take_all();
 
+        // Reflowed rows starting below the anchor push it further up the buffer.
+        let anchor_below = anchor.and_then(|anchor| anchor.below);
+        let mut below_count = 0usize;
+        let mut anchor_lost = false;
+
         for (i, mut row) in rows.drain(..).enumerate().rev() {
             // Check if reflowing should be performed.
             let last_row = match reversed.last_mut() {
                 Some(last_row) if should_reflow(last_row) => last_row,
                 _ => {
+                    if anchor_below.map_or(false, |below| i < below) {
+                        below_count += 1;
+                    }
+
                     reversed.push(row);
                     continue;
                 },
@@ -206,12 +387,21 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
                 cell.flags_mut().insert(Flags::WRAPLINE);
             }
 
+            if anchor_below.map_or(false, |below| i < below) {
+                below_count += 1;
+            }
+
             reversed.push(row);
         }
 
         // Make sure we have at least the viewport filled.
         if reversed.len() < self.lines {
-            let delta = (self.lines - reversed.len()) as i32;
+            let delta = self.lines - reversed.len();
+            if anchor_below.is_some() {
+                below_count += delta;
+            }
+
+            let delta = delta as i32;
             self.cursor.point.line = max(self.cursor.point.line - delta, Line(0));
             reversed.resize_with(self.lines, || Row::new(columns));
         }
@@ -222,7 +412,16 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
             let cursor_buffer_line = self.lines - self.cursor.point.line.0 as usize - 1;
             let available = min(cursor_buffer_line, reversed.len() - self.lines);
             let overflow = cursor_line_delta.saturating_sub(available);
-            reversed.truncate(reversed.len() + overflow - cursor_line_delta);
+            let new_len = reversed.len() + overflow - cursor_line_delta;
+
+            // Rows are dropped from the bottom, so they pull the anchor up with them.
+            if anchor_below.is_some() {
+                let removed = reversed.len() - new_len;
+                anchor_lost = removed > below_count;
+                below_count = below_count.saturating_sub(removed);
+            }
+
+            reversed.truncate(new_len);
             self.cursor.point.line = max(self.cursor.point.line - overflow, Line(0));
         }
 
@@ -239,10 +438,21 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
 
         // Clamp display offset in case lines above it got merged.
         self.display_offset = min(self.display_offset, self.history_size());
+
+        if let Some(anchor) = anchor.as_mut() {
+            anchor.below = if anchor_lost { None } else { Some(below_count) };
+        }
+
+        anchor
     }
 
     /// Shrink number of columns in each row, reflowing if necessary.
-    fn shrink_columns(&mut self, reflow: bool, columns: usize) {
+    fn shrink_columns(
+        &mut self,
+        reflow: bool,
+        columns: usize,
+        mut anchor: Option<ConptyAnchor>,
+    ) -> Option<ConptyAnchor> {
         self.columns = columns;
 
         // Remove the linewrap special case, by moving the cursor outside of the grid.
@@ -253,6 +463,12 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
 
         let mut new_raw = Vec::with_capacity(self.raw.len());
         let mut buffered: Option<Vec<T>> = None;
+
+        // Rows pushed after the anchor row are below it; the anchor always keeps its head.
+        let anchor_below = anchor.and_then(|anchor| anchor.below);
+        let anchor_index = anchor_below.unwrap_or(usize::MAX);
+        let mut anchor_seen = anchor_below.is_none();
+        let mut below_count = 0usize;
 
         let mut rows = self.raw.take_all();
         for (i, mut row) in rows.drain(..).enumerate().rev() {
@@ -280,6 +496,7 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
                             Vec::new()
                         } else {
                             // Since it fits, just push the existing line without any reflow.
+                            track_anchor_push(&mut anchor_seen, &mut below_count, i, anchor_index);
                             new_raw.push(row);
                             break;
                         }
@@ -302,6 +519,7 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
                 if len > 0 && wrapped[len - 1].flags().contains(Flags::LEADING_WIDE_CHAR_SPACER) {
                     if len == 1 {
                         row[Column(columns - 1)].flags_mut().insert(Flags::WRAPLINE);
+                        track_anchor_push(&mut anchor_seen, &mut below_count, i, anchor_index);
                         new_raw.push(row);
                         break;
                     } else {
@@ -311,6 +529,7 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
                     }
                 }
 
+                track_anchor_push(&mut anchor_seen, &mut below_count, i, anchor_index);
                 new_raw.push(row);
 
                 // Set line as wrapped if cells got removed.
@@ -365,8 +584,14 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
 
         // Reverse iterator and use it as the new grid storage.
         let mut reversed: Vec<Row<T>> = new_raw.drain(..).rev().collect();
-        reversed.truncate(self.max_scroll_limit + self.lines);
+        let keep = self.max_scroll_limit + self.lines;
+        reversed.truncate(keep);
         self.raw.replace_inner(reversed);
+
+        // Only the bottom rows survive truncation, so the anchor is gone past them.
+        if let Some(anchor) = anchor.as_mut() {
+            anchor.below = if below_count < keep { Some(below_count) } else { None };
+        }
 
         // Clamp display offset in case some lines went off.
         self.display_offset = min(self.display_offset, self.history_size());
@@ -385,5 +610,22 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
 
         // Clamp the saved cursor to the grid.
         self.saved_cursor.point.column = min(self.saved_cursor.point.column, Column(columns - 1));
+
+        anchor
+    }
+}
+
+/// Count a freshly pushed row of a reflow, keeping track of the rows below the anchor row.
+fn track_anchor_push(
+    anchor_seen: &mut bool,
+    below_count: &mut usize,
+    row_index: usize,
+    anchor_index: usize,
+) {
+    if *anchor_seen {
+        *below_count += 1;
+    } else if row_index == anchor_index {
+        // The first row pushed for the anchor row itself is the anchor row.
+        *anchor_seen = true;
     }
 }
