@@ -6,12 +6,17 @@ setlocal ENABLEDELAYEDEXPANSION
 SET BASEDIR=%~dp0
 
 if not exist "%CARGOKIT_TOOL_TEMP_DIR%" (
-    mkdir "%CARGOKIT_TOOL_TEMP_DIR%"
+    mkdir "%CARGOKIT_TOOL_TEMP_DIR%" || exit /b 1
 )
-cd /D "%CARGOKIT_TOOL_TEMP_DIR%"
+cd /D "%CARGOKIT_TOOL_TEMP_DIR%" || exit /b 1
 
 SET BUILD_TOOL_PKG_DIR=%BASEDIR%build_tool
-SET DART=%FLUTTER_ROOT%\bin\cache\dart-sdk\bin\dart
+SET "DART=%FLUTTER_ROOT%\bin\cache\dart-sdk\bin\dart.exe"
+if not exist "%DART%" (
+    echo CargoKit: Dart SDK not found at "%DART%". Check flutter.sdk or FLUTTER_ROOT. 1>&2
+    exit /b 1
+)
+if not exist .dart_tool mkdir .dart_tool || exit /b 1
 
 set BUILD_TOOL_PKG_DIR_POSIX=%BUILD_TOOL_PKG_DIR:\=/%
 
@@ -77,15 +82,17 @@ REM There is no CUR_PACKAGE_INFO it was renamed in previous step to %PREV_PACKAG
 REM which means  we need to do pub get and precompile
 if not exist "%PRECOMPILED%" (
     echo Running pub get in "%cd%"
-    "%DART%" pub get --no-precompile
-    "%DART%" compile kernel bin/build_tool_runner.dart
+    call :compile || exit /b 1
 )
 
 "%DART%" "%PRECOMPILED%" %*
+REM 253 means invalid snapshot version. Propagate every other result.
+if %ERRORLEVEL% neq 253 exit /b %ERRORLEVEL%
+call :compile || exit /b 1
+"%DART%" "%PRECOMPILED%" %*
+exit /b %ERRORLEVEL%
 
-REM 253 means invalid snapshot version.
-If %ERRORLEVEL% equ 253 (
-    "%DART%" pub get --no-precompile
-    "%DART%" compile kernel bin/build_tool_runner.dart
-    "%DART%" "%PRECOMPILED%" %*
-)
+:compile
+"%DART%" pub get --no-precompile || exit /b 1
+"%DART%" compile kernel bin/build_tool_runner.dart || exit /b 1
+exit /b 0
